@@ -13,7 +13,6 @@ import MWDATCore
 import MWDATInputs
 import MWDATMockDevice
 import UIKit
-import os
 // ast-grep-ignore: swift-testing/swift/no-new-xctest
 import XCTest
 
@@ -49,7 +48,7 @@ final class AnalysisFlowTests: XCTestCase {
   }
 
   func testAnalyzeSendsCurrentFrameAndPublishesReply() async throws {
-    StubURLProtocol.respond(status: 200, body: Self.reply(text: "555 timer, 2 LEDs\nRails powered\n---\nA 555 timer drives two LEDs."))
+    StubURLProtocol.respond(status: 200, body: claudeReplyBody(text: "555 timer, 2 LEDs\nRails powered\n---\nA 555 timer drives two LEDs."))
     let viewModel = try await startStreamingViewModel()
 
     XCTAssertTrue(viewModel.canAnalyze)
@@ -108,7 +107,7 @@ final class AnalysisFlowTests: XCTestCase {
   }
 
   func testGlassesSelectTriggersAnalysis() async throws {
-    StubURLProtocol.respond(status: 200, body: Self.reply(text: "LED reversed\n---\nThe LED is in backwards."))
+    StubURLProtocol.respond(status: 200, body: claudeReplyBody(text: "LED reversed\n---\nThe LED is in backwards."))
     let device = try XCTUnwrap(mockDevice)
     let viewModel = try await startStreamingViewModel()
 
@@ -128,10 +127,7 @@ final class AnalysisFlowTests: XCTestCase {
   // MARK: - Helpers
 
   private func makeViewModel() -> CameraViewModel {
-    let configuration = URLSessionConfiguration.ephemeral
-    configuration.protocolClasses = [StubURLProtocol.self]
-    let claude = ClaudeClient(apiKey: "test-key", session: URLSession(configuration: configuration))
-    let viewModel = CameraViewModel(wearables: Wearables.shared, claude: claude)
+    let viewModel = CameraViewModel(wearables: Wearables.shared, claude: .stubbed())
     self.viewModel = viewModel
     return viewModel
   }
@@ -145,107 +141,4 @@ final class AnalysisFlowTests: XCTestCase {
     await waitUntil(timeout: 10) { viewModel.isStreaming && viewModel.currentVideoFrame != nil }
     return viewModel
   }
-
-  private static func reply(text: String) -> String {
-    let payload: [String: Any] = [
-      "id": "msg_test",
-      "type": "message",
-      "role": "assistant",
-      "model": "claude-opus-5-5",
-      "content": [["type": "thinking", "thinking": ""], ["type": "text", "text": text]],
-      "stop_reason": "end_turn",
-      "usage": ["input_tokens": 1200, "output_tokens": 40],
-    ]
-    // Force-try is fine: the payload is a literal.
-    // swiftlint:disable:next force_try
-    return String(decoding: try! JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
-  }
-}
-
-/// Polls a main-actor condition until it holds or the timeout passes.
-@MainActor
-private func waitUntil(
-  timeout: TimeInterval,
-  file: StaticString = #filePath,
-  line: UInt = #line,
-  condition: () -> Bool
-) async {
-  let deadline = ContinuousClock.now + .seconds(timeout)
-  while !condition() {
-    guard ContinuousClock.now < deadline else {
-      XCTFail("Condition not met within \(timeout) seconds", file: file, line: line)
-      return
-    }
-    try? await Task.sleep(for: .milliseconds(50))
-  }
-}
-
-/// Answers every request with one canned response and records what was sent.
-private final class StubURLProtocol: URLProtocol, @unchecked Sendable {
-  struct Recorded: Sendable {
-    let url: String
-    let headers: [String: String]
-    let body: Data
-  }
-
-  private struct State {
-    var status = 200
-    var body = Data()
-    var requests: [Recorded] = []
-  }
-
-  private static let state = OSAllocatedUnfairLock(initialState: State())
-
-  static var requests: [Recorded] { state.withLock { $0.requests } }
-
-  static func reset() {
-    state.withLock { $0 = State() }
-  }
-
-  static func respond(status: Int, body: String) {
-    state.withLock {
-      $0.status = status
-      $0.body = Data(body.utf8)
-    }
-  }
-
-  override class func canInit(with request: URLRequest) -> Bool { true }
-  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-
-  override func startLoading() {
-    // URLSession hands the body to a URLProtocol as a stream, not as `httpBody`.
-    var body = request.httpBody ?? Data()
-    if let stream = request.httpBodyStream {
-      stream.open()
-      var buffer = [UInt8](repeating: 0, count: 64 * 1024)
-      while stream.hasBytesAvailable {
-        let read = stream.read(&buffer, maxLength: buffer.count)
-        guard read > 0 else { break }
-        body.append(buffer, count: read)
-      }
-      stream.close()
-    }
-    let recorded = Recorded(
-      url: request.url?.absoluteString ?? "",
-      headers: request.allHTTPHeaderFields ?? [:],
-      body: body)
-    let (status, responseBody) = Self.state.withLock { state -> (Int, Data) in
-      state.requests.append(recorded)
-      return (state.status, state.body)
-    }
-
-    guard let url = request.url,
-      let response = HTTPURLResponse(
-        url: url, statusCode: status, httpVersion: "HTTP/1.1",
-        headerFields: ["content-type": "application/json", "request-id": "req_test"])
-    else {
-      client?.urlProtocol(self, didFailWithError: URLError(.badURL))
-      return
-    }
-    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-    client?.urlProtocol(self, didLoad: responseBody)
-    client?.urlProtocolDidFinishLoading(self)
-  }
-
-  override func stopLoading() {}
 }

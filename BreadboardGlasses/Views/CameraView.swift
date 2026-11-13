@@ -231,6 +231,12 @@ struct CameraView: View {
         statusChip(
           label: "Inputs", value: viewModel.inputsState.description, active: viewModel.inputsState == .active,
           present: viewModel.inputsState != .inactive)
+        statusChip(
+          label: "Display", value: viewModel.displayStateText, active: viewModel.isDisplayStarted,
+          present: viewModel.hasDisplay)
+        #if DEBUG
+        MockDisplayOverlay(deviceId: viewModel.displayDeviceId)
+        #endif
       }
 
       Spacer()

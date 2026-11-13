@@ -9,6 +9,7 @@
 import AVFoundation
 import MWDATCamera
 import MWDATCore
+import MWDATDisplay
 import MWDATInputs
 import Observation
 import SwiftUI
@@ -95,6 +96,28 @@ final class CameraViewModel {
   var lastTrigger: AnalysisTrigger?
   /// The Inputs capability's state, mirrored from `GlassesInputs` for the status line.
   var inputsState: InputsState = .inactive
+  /// The Display capability's state; `nil` when the glasses have no display (or no
+  /// session is running), in which case the reply is shown on the phone only.
+  var displayState: DisplayState?
+  /// The device whose display is attached. Lets the DEBUG mock preview find the
+  /// matching simulated glasses.
+  var displayDeviceId: DeviceIdentifier?
+
+  var hasDisplay: Bool { displayState != nil }
+  var isDisplayStarted: Bool { displayState == .started }
+  /// Human-readable display state for the status line. `DisplayState` has no
+  /// `description`; "none" covers glasses without a display. Mapped here rather
+  /// than in the view: importing MWDATDisplay next to SwiftUI makes `Text`,
+  /// `Button` and `Image` ambiguous.
+  var displayStateText: String {
+    switch displayState {
+    case .starting: return "starting"
+    case .started: return "started"
+    case .stopping: return "stopping"
+    case .stopped: return "stopped"
+    case nil: return "none"
+    }
+  }
 
   var isAnalyzing: Bool { analysisPhase == .sending }
   /// A frame is on hand to send: while streaming, or frozen on the last one while paused.
@@ -204,6 +227,7 @@ final class CameraViewModel {
 
   @ObservationIgnored private let claude: ClaudeClient
   @ObservationIgnored private let glassesInputs = GlassesInputs()
+  @ObservationIgnored private let glassesDisplay = GlassesDisplay()
   @ObservationIgnored private var analysisTask: Task<Void, Never>?
   @ObservationIgnored private var lastAcceptedTriggerAt: ContinuousClock.Instant?
 
@@ -234,6 +258,7 @@ final class CameraViewModel {
     startDeviceMonitoring()
     startAppLifecycleMonitoring()
     configureGlassesInputs()
+    configureGlassesDisplay()
   }
 
   isolated deinit {
@@ -275,8 +300,10 @@ final class CameraViewModel {
     // Reflect the in-flight stop immediately so the controls disable at once; the
     // state observer drives it onward to `.stopped`.
     sessionState = .stopping
-    // Remove Inputs while the session can still answer; stop() cascades to the rest.
+    // Remove Inputs and stop Display while the session can still answer; stop()
+    // cascades to the rest.
     glassesInputs.detach()
+    detachGlassesDisplay()
     session.stop()
   }
 
@@ -454,6 +481,7 @@ final class CameraViewModel {
     analyzedFrame = frame
     analysisErrorMessage = nil
     analysisPhase = .sending
+    refreshGlassesDisplay()
     analysisTask = Task { [weak self, claude] in
       do {
         let result = try await claude.analyze(jpegData: jpegData)
@@ -468,11 +496,13 @@ final class CameraViewModel {
     analysis = result
     analysisErrorMessage = nil
     analysisPhase = .done
+    refreshGlassesDisplay()
   }
 
   private func failAnalysis(_ message: String) {
     analysisErrorMessage = message
     analysisPhase = .failed
+    refreshGlassesDisplay()
   }
 
   /// Routes glasses gestures (touchpad double tap, Neural Band tap, capture and
@@ -483,6 +513,54 @@ final class CameraViewModel {
     }
     glassesInputs.onStateChange = { [weak self] state in
       self?.inputsState = state
+    }
+  }
+
+  // MARK: - Glasses display
+
+  /// A tap on the card shown on the glasses asks for a fresh analysis.
+  private func configureGlassesDisplay() {
+    glassesDisplay.onTap = { [weak self] in
+      self?.analyze(trigger: .displayTap)
+    }
+    glassesDisplay.onStateChange = { [weak self] state in
+      self?.displayState = state
+    }
+  }
+
+  /// Adds the Display capability when the session's glasses have a display; other
+  /// glasses simply run phone-only. Safe to call again for the same session.
+  private func attachGlassesDisplay(to session: DeviceSession) {
+    guard glassesDisplay.attach(to: session) else {
+      displayState = nil
+      displayDeviceId = nil
+      return
+    }
+    displayDeviceId = session.deviceId
+    displayState = glassesDisplay.state
+    refreshGlassesDisplay()
+  }
+
+  private func detachGlassesDisplay() {
+    glassesDisplay.detach()
+    displayState = nil
+    displayDeviceId = nil
+  }
+
+  /// Puts the screen matching the analysis phase on the glasses. Every send
+  /// replaces the whole display, so this is called on each phase change and again
+  /// when a paused session resumes.
+  private func refreshGlassesDisplay() {
+    guard glassesDisplay.isAttached else { return }
+    switch analysisPhase {
+    case .idle:
+      glassesDisplay.showReady()
+    case .sending:
+      glassesDisplay.showWorking()
+    case .done:
+      glassesDisplay.showResult(lines: analysis?.glassesLines ?? [])
+    case .failed:
+      glassesDisplay.showError(analysisErrorMessage ?? "Analysis failed")
     }
   }
 
@@ -574,13 +652,15 @@ final class CameraViewModel {
     switch state {
     case .started:
       // Capabilities can only be added to a started session. Also runs when a paused
-      // session resumes; attaching is a no-op while Inputs is still alive.
+      // session resumes; attaching is a no-op for capabilities that are still alive.
       if let session = deviceSession {
         glassesInputs.attach(to: session)
+        attachGlassesDisplay(to: session)
       }
     case .stopped:
       endBackgroundStopErrorSuppression()
       glassesInputs.detach()
+      detachGlassesDisplay()
       cleanupSession()
     case .idle, .starting, .paused, .stopping:
       break
