@@ -57,6 +57,10 @@ struct MockDeviceKitView: View {
                 MockDeviceKitButton("Pair Ray-Ban Meta", disabled: viewModel.cardViewModels.count >= 3) {
                   viewModel.pairGlasses()
                 }
+
+                MockDeviceKitButton("Pair Meta Ray-Ban Display", disabled: viewModel.cardViewModels.count >= 3) {
+                  viewModel.pairGlasses(model: .metaRayBanDisplay)
+                }
               } else {
                 MockDeviceKitButton("Enable MockDeviceKit") {
                   viewModel.enable()

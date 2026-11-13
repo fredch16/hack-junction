@@ -47,6 +47,7 @@ final class WearablesViewModel {
     registrationTask = Task {
       for await registrationState in wearables.registrationStateStream() {
         self.registrationState = registrationState
+        SessionLogger.shared.log(.registration, "registration_state", ["state": .describing(registrationState)])
       }
     }
   }
@@ -65,6 +66,7 @@ final class WearablesViewModel {
     deviceStreamTask = Task {
       for await devices in wearables.devicesStream() {
         self.devices = devices
+        SessionLogger.shared.log(.device, "devices", ["count": .int(devices.count), "ids": "\(devices.joined(separator: ","))"])
         // Monitor compatibility for each device
         monitorDeviceCompatibility(devices: devices)
       }
@@ -142,6 +144,7 @@ final class WearablesViewModel {
   }
 
   func showError(_ error: String) {
+    SessionLogger.shared.log(.error, "wearables_error", ["message": "\(error)"])
     errorMessage = error
     showError = true
   }
@@ -160,6 +163,7 @@ final class WearablesViewModel {
     deviceName: String
   ) {
     deviceCompatibility[deviceId] = compatibility
+    SessionLogger.shared.log(.device, "compatibility", ["deviceId": "\(deviceId)", "compatibility": .describing(compatibility)])
     updateFirmwareUpdateRequired()
     if compatibility == .deviceUpdateRequired {
       showError("\(deviceName) needs an update to work with this app.")

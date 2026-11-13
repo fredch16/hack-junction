@@ -12,6 +12,7 @@ import MWDATCore
 import MWDATDisplay
 import MWDATInputs
 import Observation
+import os
 import SwiftUI
 import UIKit
 
@@ -132,7 +133,9 @@ final class CameraViewModel {
   var recordingStartDate: Date?
   /// Whether to record the glasses-microphone (Bluetooth HFP) audio into videos
   /// (sound-in-video). Toggled from the mic button shown while streaming.
-  var includeAudioInStream: Bool = true
+  /// Off by default: replay through the Mock Device Kit uses video only, and the glasses
+  /// mic path (Bluetooth HFP) is what crashes the simulator's audio engine.
+  var includeAudioInStream: Bool = false
   /// Mic denied — iOS won't re-prompt. Drives the toggle's disabled look + tap-to-Settings.
   /// Still required for glasses audio: iOS gates HFP capture behind mic permission too.
   var micDenied: Bool { AVAudioApplication.shared.recordPermission == .denied }
@@ -226,6 +229,9 @@ final class CameraViewModel {
   @ObservationIgnored private let backgroundStopErrorSuppressionTimeout: Duration
 
   @ObservationIgnored private let claude: ClaudeClient
+  @ObservationIgnored private let log: SessionLogger
+  /// Frames seen on the current stream; the frame callback runs off the main actor.
+  @ObservationIgnored private let frameCounter = OSAllocatedUnfairLock(initialState: 0)
   @ObservationIgnored private let glassesInputs = GlassesInputs()
   @ObservationIgnored private let glassesDisplay = GlassesDisplay()
   @ObservationIgnored private var analysisTask: Task<Void, Never>?
@@ -249,10 +255,12 @@ final class CameraViewModel {
   init(
     wearables: WearablesInterface,
     claude: ClaudeClient = ClaudeClient(),
+    log: SessionLogger = .shared,
     backgroundStopErrorSuppressionTimeout: Duration = .seconds(5)
   ) {
     self.wearables = wearables
     self.claude = claude
+    self.log = log
     self.deviceSelector = AutoDeviceSelector(wearables: wearables)
     self.backgroundStopErrorSuppressionTimeout = backgroundStopErrorSuppressionTimeout
     startDeviceMonitoring()
@@ -280,6 +288,7 @@ final class CameraViewModel {
     do throws(DeviceSessionError) {
       let session = try wearables.createSession(deviceSelector: deviceSelector)
       deviceSession = session
+      log.log(.session, "session_created", ["deviceId": LogValue(session.deviceId)])
       // Subscribe before start() so no initial state transitions are missed.
       observeSession(session)
       // Reflect the in-flight request immediately; the observer drives it onward.
@@ -300,6 +309,7 @@ final class CameraViewModel {
     // Reflect the in-flight stop immediately so the controls disable at once; the
     // state observer drives it onward to `.stopped`.
     sessionState = .stopping
+    log.log(.session, "session_stop_requested")
     // Remove Inputs and stop Display while the session can still answer; stop()
     // cascades to the rest.
     glassesInputs.detach()
@@ -322,12 +332,15 @@ final class CameraViewModel {
     guard camera == nil else { return }
 
     do {
-      if try await wearables.checkPermissionStatus(.camera) == .granted {
+      let status = try await wearables.checkPermissionStatus(.camera)
+      log.log(.permission, "camera_permission_checked", ["status": .describing(status)])
+      if status == .granted {
         beginStream(on: session)
       } else {
         showCameraPermissionRedirectConfirm = true
       }
     } catch {
+      log.log(.error, "camera_permission_check_failed", ["message": "\(error.localizedDescription)"])
       showError(error.localizedDescription)
     }
   }
@@ -339,11 +352,14 @@ final class CameraViewModel {
     showCameraPermissionRedirectConfirm = false
     guard let session = deviceSession, session.state == .started, camera == nil else { return }
     do {
-      guard try await wearables.requestPermission(.camera) == .granted else {
+      let status = try await wearables.requestPermission(.camera)
+      log.log(.permission, "camera_permission_requested", ["status": .describing(status)])
+      guard status == .granted else {
         showError("Camera permission denied")
         return
       }
     } catch {
+      log.log(.error, "camera_permission_request_failed", ["message": "\(error.localizedDescription)"])
       showError(error.localizedDescription)
       return
     }
@@ -370,6 +386,10 @@ final class CameraViewModel {
         return
       }
       camera = newCamera
+      frameCounter.withLock { $0 = 0 }
+      log.log(.stream, "stream_requested", [
+        "codec": "hvc1", "resolution": .describing(Self.streamResolution), "frameRate": .int(Int(Self.streamFrameRate)),
+      ])
       // Subscribe before start() so no initial state transitions are missed.
       setupStreamListeners(for: newCamera.stream)
       // Reflect the in-flight request immediately; the observer drives it onward.
@@ -422,6 +442,7 @@ final class CameraViewModel {
     // Flip the intent flag synchronously so the toggle and UI don't lag the
     // frame-driven recorder; the file starts on the next frame.
     isRecording = true
+    log.log(.recording, "recording_requested", ["includeAudio": .bool(includeAudioInStream)])
     // If the glasses mic isn't available, flip the mic off so the button reflects that this
     // recording is video-only (the phone mic is never used). Left off afterward — the user can
     // re-tap the mic to turn it back on.
@@ -445,12 +466,15 @@ final class CameraViewModel {
     // Show a preview/share sheet (mirrors the photo flow) for the finalized file.
     switch await videoRecorder.stopRecording() {
     case .completed(let url):
+      log.log(.recording, "recording_saved", ["file": "\(url.lastPathComponent)"])
       activePreview = .video(url)
     case .noRecording:
+      log.log(.error, "recording_never_started")
       // Reached only after the intent guard + start wait, so while streaming this
       // means the recording never started (e.g. the writer failed to start).
       showError("Couldn't start recording. Try again.")
     case .failed:
+      log.log(.error, "recording_failed")
       showError("Recording couldn't be saved. Try again.")
     }
   }
@@ -466,6 +490,7 @@ final class CameraViewModel {
     if let last = lastAcceptedTriggerAt, now - last < Self.triggerDebounce { return }
     lastAcceptedTriggerAt = now
     lastTrigger = trigger
+    log.log(.api, "analysis_triggered", ["trigger": "\(trigger.rawValue)"])
 
     // The last decoded frame is kept while the stream is paused, so a paused
     // (frozen) preview can still be analyzed.
@@ -482,17 +507,34 @@ final class CameraViewModel {
     analysisErrorMessage = nil
     analysisPhase = .sending
     refreshGlassesDisplay()
+    log.log(.api, "analysis_request", ["imageBytes": .int(jpegData.count), "model": "\(ClaudeClient.model)"])
+    let startedAt = ContinuousClock.now
     analysisTask = Task { [weak self, claude] in
       do {
         let result = try await claude.analyze(jpegData: jpegData)
         self?.finishAnalysis(result)
       } catch {
+        let elapsed = ContinuousClock.now - startedAt
+        self?.log.log(.api, "analysis_failed", [
+          "latencyMs": .int(Int(elapsed / .milliseconds(1))), "message": "\(error.localizedDescription)",
+        ])
         self?.failAnalysis(error.localizedDescription)
       }
     }
   }
 
   private func finishAnalysis(_ result: BreadboardAnalysis) {
+    log.log(.api, "analysis_reply", [
+      "model": "\(result.model)",
+      "latencyMs": .int(result.latencyMs),
+      "httpStatus": .int(result.httpStatus),
+      "inputTokens": LogValue(result.inputTokens),
+      "outputTokens": LogValue(result.outputTokens),
+      "stopReason": LogValue(result.stopReason),
+      "requestId": LogValue(result.requestID),
+      "attempts": .int(result.attempts),
+      "glassesLines": "\(result.glassesLines.joined(separator: " / "))",
+    ])
     analysis = result
     analysisErrorMessage = nil
     analysisPhase = .done
@@ -513,6 +555,16 @@ final class CameraViewModel {
     }
     glassesInputs.onStateChange = { [weak self] state in
       self?.inputsState = state
+      self?.log.log(.inputs, "inputs_state", ["state": "\(state.description)"])
+    }
+    glassesInputs.onEvent = { [weak self] description, deviceTimestampMs in
+      self?.log.log(.inputs, "input_event", ["event": "\(description)", "deviceTimestampMs": .int(Int(deviceTimestampMs))])
+    }
+    glassesInputs.onError = { [weak self] error in
+      self?.log.log(.error, "inputs_error", ["message": "\(error.localizedDescription)"])
+    }
+    glassesInputs.onNote = { [weak self] note in
+      self?.log.log(.inputs, "inputs_note", ["note": "\(note)"])
     }
   }
 
@@ -525,6 +577,10 @@ final class CameraViewModel {
     }
     glassesDisplay.onStateChange = { [weak self] state in
       self?.displayState = state
+      self?.log.log(.display, "display_state", ["state": .describing(state)])
+    }
+    glassesDisplay.onNote = { [weak self] note in
+      self?.log.log(.display, "display_note", ["note": "\(note)"])
     }
   }
 
@@ -576,13 +632,10 @@ final class CameraViewModel {
     discardPreview(preview)
   }
 
-  /// Deletes a finished video capture's temporary file. Photos are held in
-  /// memory, so there's nothing on disk to remove for them.
-  func discardPreview(_ preview: CapturePreview) {
-    if case .video(let url) = preview {
-      try? FileManager.default.removeItem(at: url)
-    }
-  }
+  /// Closing the preview keeps the file: recordings live in `RecordingStore` so they
+  /// can be shared later or replayed through the Mock Device Kit. Photos are held in
+  /// memory, so there's nothing on disk for them either.
+  func discardPreview(_ preview: CapturePreview) {}
 
   // MARK: - Device monitoring
 
@@ -593,6 +646,7 @@ final class CameraViewModel {
       guard let self else { return }
       for await deviceId in deviceSelector.activeDeviceStream() {
         hasActiveDevice = deviceId != nil
+        log.log(.device, "active_device", ["deviceId": LogValue(deviceId)])
       }
     }
   }
@@ -607,6 +661,7 @@ final class CameraViewModel {
   }
 
   private func handleDidEnterBackground() {
+    log.log(.app, "background_session_stop", ["hadStream": .bool(hasStream)])
     guard hasSession, hasStream, sessionState != .stopping else { return }
 
     beginBackgroundStopErrorSuppression()
@@ -646,6 +701,7 @@ final class CameraViewModel {
 
   private func handleSessionStateChange(_ state: DeviceSessionState) {
     sessionState = state
+    log.log(.session, "session_state", ["state": "\(state.description)"])
     // Keep the phone awake while connected: locking it backgrounds the app, which
     // ends the session (see `handleDidEnterBackground`).
     UIApplication.shared.isIdleTimerDisabled = hasSession
@@ -668,6 +724,9 @@ final class CameraViewModel {
   }
 
   private func handleSessionError(_ error: DeviceSessionError) {
+    log.log(.error, "session_error", [
+      "message": "\(error.localizedDescription)", "suppressed": .bool(isStoppingForBackground),
+    ])
     // Backgrounding the app intentionally ends the preview session; the SDK can
     // still emit teardown errors while that stop converges, and surfacing those
     // would show a false "something went wrong" alert on return.
@@ -693,6 +752,7 @@ final class CameraViewModel {
 
     stream.videoFramePublisher.listen { [weak self] frame in
       guard let self else { return }
+      self.logFrame(frame)
 
       // Append to the recorder (no-op unless recording) off the main actor so it
       // keeps writing while the app is backgrounded.
@@ -733,6 +793,7 @@ final class CameraViewModel {
 
   private func handleStreamStateChange(_ state: StreamState) {
     streamState = state
+    log.log(.stream, "stream_state", ["state": .describing(state)])
     if state == .stopped {
       // Terminal — finalize any recording, then converge teardown. Covers both
       // user-initiated stop and SDK auto-stop (disconnect, error, session end).
@@ -755,6 +816,24 @@ final class CameraViewModel {
     hasReceivedFirstFrame = false
   }
 
+  /// One log record per received frame: its index on this stream, presentation time,
+  /// whether it is a keyframe, and its compressed size.
+  nonisolated private func logFrame(_ frame: VideoFrame) {
+    let buffer = frame.sampleBuffer
+    let index = frameCounter.withLock { count -> Int in
+      defer { count += 1 }
+      return count
+    }
+    let pts = CMSampleBufferGetPresentationTimeStamp(buffer).seconds
+    var isKeyframe = true
+    if let attachments = CMSampleBufferGetSampleAttachmentsArray(buffer, createIfNecessary: false) as? [[CFString: Any]],
+      let first = attachments.first
+    {
+      isKeyframe = !(first[kCMSampleAttachmentKey_NotSync] as? Bool ?? false)
+    }
+    log.logFrame(index: index, ptsSeconds: pts, isKeyframe: isKeyframe, byteCount: CMSampleBufferGetTotalSampleSize(buffer))
+  }
+
   /// Appends a frame to the recorder. `nonisolated` so it keeps writing while the
   /// app is backgrounded (the recorder is thread-safe).
   nonisolated private func appendVideoFrame(_ frame: VideoFrame) {
@@ -762,6 +841,9 @@ final class CameraViewModel {
   }
 
   private func handleStreamError(_ error: StreamError) {
+    log.log(.error, "stream_error", [
+      "message": "\(error.localizedDescription)", "suppressed": .bool(isStoppingForBackground),
+    ])
     // Same bounded suppression window as `handleSessionError`: hide only the
     // expected teardown noise from an intentional background-driven stop.
     guard !isStoppingForBackground else { return }
@@ -776,6 +858,7 @@ final class CameraViewModel {
   }
 
   private func showError(_ message: String) {
+    log.log(.error, "error_alert", ["message": "\(message)"])
     errorMessage = message
     showError = true
   }

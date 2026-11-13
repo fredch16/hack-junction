@@ -124,16 +124,40 @@ final class AnalysisFlowTests: XCTestCase {
     XCTAssertEqual(StubURLProtocol.requests.count, 1)
   }
 
+  func testSessionLogRecordsStatesFramesAndLatency() async throws {
+    StubURLProtocol.respond(status: 200, body: claudeReplyBody(text: "LED reversed\n---\nThe LED is in backwards."))
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("log-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let log = SessionLogger(directory: directory)
+    let viewModel = try await startStreamingViewModel(log: log)
+
+    viewModel.analyze(trigger: .phoneButton)
+    await waitUntil(timeout: 10) { viewModel.analysisPhase == .done }
+
+    let url = try await log.exportJSON()
+    let document = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+    let events = try XCTUnwrap(document["events"] as? [[String: Any]])
+    let names = Set(events.compactMap { $0["event"] as? String })
+    for expected in ["session_created", "session_state", "camera_permission_checked", "stream_state", "frame",
+      "analysis_triggered", "analysis_request", "analysis_reply"]
+    {
+      XCTAssertTrue(names.contains(expected), "missing \(expected)")
+    }
+    let reply = try XCTUnwrap(events.first { $0["event"] as? String == "analysis_reply" }?["data"] as? [String: Any])
+    XCTAssertNotNil(reply["latencyMs"] as? Int)
+    XCTAssertEqual(reply["glassesLines"] as? String, "LED reversed")
+  }
+
   // MARK: - Helpers
 
-  private func makeViewModel() -> CameraViewModel {
-    let viewModel = CameraViewModel(wearables: Wearables.shared, claude: .stubbed())
+  private func makeViewModel(log: SessionLogger = .shared) -> CameraViewModel {
+    let viewModel = CameraViewModel(wearables: Wearables.shared, claude: .stubbed(), log: log)
     self.viewModel = viewModel
     return viewModel
   }
 
-  private func startStreamingViewModel() async throws -> CameraViewModel {
-    let viewModel = makeViewModel()
+  private func startStreamingViewModel(log: SessionLogger = .shared) async throws -> CameraViewModel {
+    let viewModel = makeViewModel(log: log)
     await waitUntil(timeout: 5) { viewModel.hasActiveDevice }
     viewModel.startSession()
     await waitUntil(timeout: 5) { viewModel.isSessionActive }

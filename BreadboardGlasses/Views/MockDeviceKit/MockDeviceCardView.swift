@@ -27,6 +27,8 @@ struct MockDeviceCardView: View {
   @State private var showingVideoPicker = false
   @State private var showingImagePicker = false
   @State private var expanded = true
+  // Saved recordings offered for replay; reloaded whenever the card appears.
+  @State private var recordings: [RecordingFile] = []
 
   private var isCameraSourceSelected: Bool {
     viewModel.cameraSource == .front || viewModel.cameraSource == .back
@@ -136,6 +138,13 @@ struct MockDeviceCardView: View {
               }
             }
 
+            // Replay a saved recording of the glasses stream as the camera feed
+            RecordingReplayPicker(
+              recordings: recordings,
+              replayedRecordingName: viewModel.replayedRecordingName,
+              onSelect: { viewModel.replayRecording($0) }
+            )
+
             // Captured image control — hidden when a camera source (front/back) is selected
             if !isCameraSourceSelected {
               if viewModel.hasCapturedImage {
@@ -159,6 +168,7 @@ struct MockDeviceCardView: View {
       }
       .padding()
     }
+    .onAppear { recordings = RecordingStore.list() }
     .alert("Camera access required", isPresented: $viewModel.showCameraPermissionAlert) {
       Button("Open Settings") {
         viewModel.openSettings()
@@ -208,6 +218,48 @@ private struct CameraSourcePicker: View {
           .stroke(Color.secondary.opacity(0.3), lineWidth: 1)
       )
     }
+  }
+}
+
+private struct RecordingReplayPicker: View {
+  let recordings: [RecordingFile]
+  let replayedRecordingName: String?
+  let onSelect: (RecordingFile) -> Void
+
+  private var currentLabel: String {
+    if let replayedRecordingName {
+      return replayedRecordingName
+    }
+    return recordings.isEmpty ? "None saved" : "Choose…"
+  }
+
+  var body: some View {
+    Menu {
+      ForEach(recordings) { recording in
+        Button(recording.name) { onSelect(recording) }
+      }
+    } label: {
+      HStack {
+        Text("Replay recording: \(currentLabel)")
+          .font(.body)
+          .foregroundStyle(.primary)
+          .lineLimit(1)
+          .truncationMode(.middle)
+        Spacer()
+        Image(systemName: "chevron.down")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      }
+      .frame(maxWidth: .infinity, minHeight: 44)
+      .padding(.horizontal, 12)
+      .overlay(
+        RoundedRectangle(cornerRadius: 16)
+          .stroke(Color.secondary.opacity(0.3), lineWidth: 1)
+      )
+    }
+    .disabled(recordings.isEmpty)
+    .opacity(recordings.isEmpty ? 0.6 : 1.0)
+    .accessibilityIdentifier("replay_recording_menu")
   }
 }
 

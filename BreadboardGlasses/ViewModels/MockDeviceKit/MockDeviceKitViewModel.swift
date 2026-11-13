@@ -46,16 +46,17 @@ final class MockDeviceKitViewModel {
     isEnabled = false
   }
 
-  // Add a new mock Ray-Ban Meta device
-  func pairGlasses() {
+  // Add a new mock device. Defaults to Ray-Ban Meta; pass `.metaRayBanDisplay` for a
+  // display-capable mock.
+  func pairGlasses(model: GlassesModel = .rayBanMeta) {
     let mockDevice: MockGlasses
     do {
-      mockDevice = try mockDeviceKit.pairGlasses(model: .rayBanMeta)
+      mockDevice = try mockDeviceKit.pairGlasses(model: model)
     } catch {
       showError(error.localizedDescription)
       return
     }
-    cardViewModels.append(MockDeviceCardViewModel(device: mockDevice))
+    cardViewModels.append(MockDeviceCardViewModel(device: mockDevice, model: model))
   }
 
   func unpairDevice(_ device: MockDevice) {

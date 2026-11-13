@@ -26,6 +26,8 @@ struct CameraView: View {
   @Bindable var wearablesVM: WearablesViewModel
   @State private var showSettingsMenu: Bool = false
   @State private var isLaunchingUpdate: Bool = false
+  @State private var showSessionLog: Bool = false
+  @State private var showRecordings: Bool = false
 
   init(wearables: WearablesInterface, wearablesVM: WearablesViewModel) {
     self._viewModel = State(wrappedValue: CameraViewModel(wearables: wearables))
@@ -106,6 +108,8 @@ struct CameraView: View {
     } message: {
       Text("To preview your glasses camera, you'll be taken to the Meta AI app to grant access, then returned here.")
     }
+    .sheet(isPresented: $showSessionLog) { SessionLogView() }
+    .sheet(isPresented: $showRecordings) { RecordingsView() }
     .navigationBarHidden(true)
   }
 
@@ -249,16 +253,28 @@ struct CameraView: View {
       }
       .overlay(alignment: .trailing) {
         if showSettingsMenu {
-          CustomButton(
-            title: "Disconnect",
-            style: .destructive,
-            isDisabled: wearablesVM.registrationState != .registered
-          ) {
-            wearablesVM.disconnectGlasses()
-            withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) { showSettingsMenu = false }
+          VStack(spacing: 8) {
+            CustomButton(title: "Session log", style: .primary, isDisabled: false) {
+              showSessionLog = true
+              withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) { showSettingsMenu = false }
+            }
+            .accessibilityIdentifier("session_log_button")
+            CustomButton(title: "Recordings", style: .primary, isDisabled: false) {
+              showRecordings = true
+              withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) { showSettingsMenu = false }
+            }
+            .accessibilityIdentifier("recordings_button")
+            CustomButton(
+              title: "Disconnect",
+              style: .destructive,
+              isDisabled: wearablesVM.registrationState != .registered
+            ) {
+              wearablesVM.disconnectGlasses()
+              withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) { showSettingsMenu = false }
+            }
           }
-          .frame(width: 120)
-          .offset(y: 44)
+          .frame(width: 150)
+          .offset(y: 100)
           .transition(.scale(scale: 0.01, anchor: .topTrailing).combined(with: .opacity))
         }
       }

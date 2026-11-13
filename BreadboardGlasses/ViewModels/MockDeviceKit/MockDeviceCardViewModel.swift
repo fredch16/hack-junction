@@ -26,16 +26,22 @@ import UIKit
 @MainActor
 final class MockDeviceCardViewModel {
   let device: MockGlasses
+  /// The model this mock was paired as, when known (cards rebuilt from already-paired
+  /// devices don't know it).
+  let model: GlassesModel?
   var hasCameraFeed: Bool = false
   var hasCapturedImage: Bool = false
   var cameraSource: CameraFacing?
+  /// File name of the saved recording currently used as the camera feed, if any.
+  var replayedRecordingName: String?
   var isPoweredOn: Bool = false
   var isDonned: Bool = false
   var isUnfolded: Bool = false
   var showCameraPermissionAlert: Bool = false
 
-  init(device: MockGlasses, hasCameraFeed: Bool = false, hasCapturedImage: Bool = false) {
+  init(device: MockGlasses, model: GlassesModel? = nil, hasCameraFeed: Bool = false, hasCapturedImage: Bool = false) {
     self.device = device
+    self.model = model
     self.hasCameraFeed = hasCameraFeed
     self.hasCapturedImage = hasCapturedImage
   }
@@ -43,7 +49,7 @@ final class MockDeviceCardViewModel {
   var id: String { device.deviceIdentifier }
 
   // Display name for the mock device in the UI
-  var deviceName: String { "Mock glasses" }
+  var deviceName: String { model == .metaRayBanDisplay ? "Mock display glasses" : "Mock glasses" }
 
   func powerOn() {
     device.powerOn()
@@ -102,6 +108,7 @@ final class MockDeviceCardViewModel {
       device.services.camera.setCameraFeed(cameraFacing: facing)
       self.cameraSource = facing
       self.hasCameraFeed = false
+      self.replayedRecordingName = nil
     }
   }
 
@@ -115,6 +122,16 @@ final class MockDeviceCardViewModel {
     device.services.camera.setCameraFeed(fileURL: url)
     hasCameraFeed = true
     cameraSource = nil
+    replayedRecordingName = nil
+  }
+
+  /// Replays a saved recording of the glasses stream as this mock device's camera feed.
+  /// Recordings are already HEVC (hvc1) in passthrough from the real stream — the format
+  /// the mock camera expects — so the file is handed over as is, the same way a video
+  /// picked from the photo library is once the picker has exported it to HEVC.
+  func replayRecording(_ recording: RecordingFile) {
+    selectVideo(from: recording.url)
+    replayedRecordingName = recording.name
   }
 
   func selectImage(from url: URL) {

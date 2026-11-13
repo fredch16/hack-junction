@@ -18,8 +18,10 @@ enum RecordingStopResult {
   case failed
 }
 
-/// Records the glasses camera stream to a `.mov` in the temporary directory. Owns
-/// the `AVAssetWriter` and delegates compressed video to `VideoCaptureHandler` and
+/// Records the glasses camera stream to a `.mov` in `RecordingStore.directory`
+/// (Documents/Recordings), so recordings persist and can be replayed later as a mock
+/// camera feed through the Mock Device Kit. Owns the `AVAssetWriter` and delegates
+/// compressed video to `VideoCaptureHandler` and
 /// (when enabled) glasses-mic (Bluetooth HFP) audio to `AudioCaptureHandler` on the same writer.
 /// Thread-safe via `OSAllocatedUnfairLock`, which guards the non-Sendable AVFoundation state.
 final class VideoRecorder: Sendable {
@@ -103,8 +105,7 @@ final class VideoRecorder: Sendable {
 
     guard width > 0, height > 0 else { return }
 
-    let timestamp = Date().timeIntervalSince1970
-    let url = FileManager.default.temporaryDirectory.appendingPathComponent("recording_\(timestamp).mov")
+    let url = RecordingStore.newRecordingURL()
 
     do {
       let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
