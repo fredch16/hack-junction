@@ -9,6 +9,7 @@
 import AVFoundation
 import MWDATCamera
 import MWDATCore
+import MWDATInputs
 import Observation
 import SwiftUI
 import UIKit
@@ -34,6 +35,14 @@ enum CapturePreview: Identifiable {
     case .video(let url): return "video:\(url.absoluteString)"
     }
   }
+}
+
+/// Where the current Claude request stands. Drives the Analyze button and the result panel.
+enum AnalysisPhase: Equatable {
+  case idle
+  case sending
+  case done
+  case failed
 }
 
 /// Drives the camera screen by exercising the SDK's camera lifecycle as explicit
@@ -73,6 +82,23 @@ final class CameraViewModel {
   /// The capture currently shown in the preview/share sheet (photo or video).
   var activePreview: CapturePreview?
   var isCapturingPhoto: Bool = false
+
+  // MARK: - Analysis
+
+  var analysisPhase: AnalysisPhase = .idle
+  /// The latest successful reply; stays on screen until the next one replaces it.
+  var analysis: BreadboardAnalysis?
+  var analysisErrorMessage: String?
+  /// The frame that was sent for the current request, shown as a thumbnail.
+  var analyzedFrame: UIImage?
+  /// What asked for the current (or latest) analysis.
+  var lastTrigger: AnalysisTrigger?
+  /// The Inputs capability's state, mirrored from `GlassesInputs` for the status line.
+  var inputsState: InputsState = .inactive
+
+  var isAnalyzing: Bool { analysisPhase == .sending }
+  /// A frame is on hand to send: while streaming, or frozen on the last one while paused.
+  var canAnalyze: Bool { currentVideoFrame != nil && !isAnalyzing }
 
   // MARK: - Video recording
 
@@ -176,23 +202,45 @@ final class CameraViewModel {
     "Couldn't capture photo. There may not be enough storage, or another capture is in progress. Try again in a few moments."
   @ObservationIgnored private let backgroundStopErrorSuppressionTimeout: Duration
 
+  @ObservationIgnored private let claude: ClaudeClient
+  @ObservationIgnored private let glassesInputs = GlassesInputs()
+  @ObservationIgnored private var analysisTask: Task<Void, Never>?
+  @ObservationIgnored private var lastAcceptedTriggerAt: ContinuousClock.Instant?
+
+  /// The frame sent to Claude is a video frame, not a photo capture: a still crosses
+  /// on the file-transfer channel, which takes the session's other capabilities
+  /// (Inputs, Display) down with it. So ask for the largest frames, and fewer of
+  /// them — the SDK lowers resolution, then frame rate, on its own when Bluetooth
+  /// bandwidth runs short. Tune here if frames arrive too compressed to read.
+  private static let streamResolution: StreamingResolution = .high
+  private static let streamFrameRate: UInt = 15
+
+  /// Glasses gestures can arrive twice for one intent (a capture-button double press
+  /// is delivered as a short press followed by a double press), so triggers closer
+  /// together than this are treated as one.
+  private static let triggerDebounce: Duration = .seconds(1)
+
   // MARK: - Init
 
   init(
     wearables: WearablesInterface,
+    claude: ClaudeClient = ClaudeClient(),
     backgroundStopErrorSuppressionTimeout: Duration = .seconds(5)
   ) {
     self.wearables = wearables
+    self.claude = claude
     self.deviceSelector = AutoDeviceSelector(wearables: wearables)
     self.backgroundStopErrorSuppressionTimeout = backgroundStopErrorSuppressionTimeout
     startDeviceMonitoring()
     startAppLifecycleMonitoring()
+    configureGlassesInputs()
   }
 
   isolated deinit {
     deviceMonitorTask?.cancel()
     appLifecycleTask?.cancel()
     backgroundStopSuppressionTask?.cancel()
+    analysisTask?.cancel()
     deviceSession?.stop()
   }
 
@@ -227,6 +275,8 @@ final class CameraViewModel {
     // Reflect the in-flight stop immediately so the controls disable at once; the
     // state observer drives it onward to `.stopped`.
     sessionState = .stopping
+    // Remove Inputs while the session can still answer; stop() cascades to the rest.
+    glassesInputs.detach()
     session.stop()
   }
 
@@ -282,8 +332,8 @@ final class CameraViewModel {
     // AudioCaptureHandler, so the SDK stream needs only the public video config (no audio codec).
     let config = StreamConfiguration(
       videoCodec: VideoCodec.hvc1,
-      resolution: StreamingResolution.low,
-      frameRate: 24
+      resolution: Self.streamResolution,
+      frameRate: Self.streamFrameRate
     )
 
     do {
@@ -378,6 +428,64 @@ final class CameraViewModel {
     }
   }
 
+  // MARK: - Analysis
+
+  /// Sends the latest camera frame to Claude and publishes the reply. Called by the
+  /// Analyze button and by glasses gestures. One request at a time: a trigger that
+  /// arrives while a request is in flight, or right on the heels of another, is dropped.
+  func analyze(trigger: AnalysisTrigger) {
+    guard !isAnalyzing else { return }
+    let now = ContinuousClock.now
+    if let last = lastAcceptedTriggerAt, now - last < Self.triggerDebounce { return }
+    lastAcceptedTriggerAt = now
+    lastTrigger = trigger
+
+    // The last decoded frame is kept while the stream is paused, so a paused
+    // (frozen) preview can still be analyzed.
+    guard let frame = currentVideoFrame else {
+      failAnalysis("No camera frame yet. Start the preview first.")
+      return
+    }
+    guard let jpegData = ClaudeClient.jpegData(for: frame) else {
+      failAnalysis("Couldn't encode the camera frame.")
+      return
+    }
+
+    analyzedFrame = frame
+    analysisErrorMessage = nil
+    analysisPhase = .sending
+    analysisTask = Task { [weak self, claude] in
+      do {
+        let result = try await claude.analyze(jpegData: jpegData)
+        self?.finishAnalysis(result)
+      } catch {
+        self?.failAnalysis(error.localizedDescription)
+      }
+    }
+  }
+
+  private func finishAnalysis(_ result: BreadboardAnalysis) {
+    analysis = result
+    analysisErrorMessage = nil
+    analysisPhase = .done
+  }
+
+  private func failAnalysis(_ message: String) {
+    analysisErrorMessage = message
+    analysisPhase = .failed
+  }
+
+  /// Routes glasses gestures (touchpad double tap, Neural Band tap, capture and
+  /// action buttons) into `analyze(trigger:)`.
+  private func configureGlassesInputs() {
+    glassesInputs.onTrigger = { [weak self] trigger in
+      self?.analyze(trigger: trigger)
+    }
+    glassesInputs.onStateChange = { [weak self] state in
+      self?.inputsState = state
+    }
+  }
+
   // MARK: - Dismissers
 
   func dismissError() {
@@ -460,9 +568,22 @@ final class CameraViewModel {
 
   private func handleSessionStateChange(_ state: DeviceSessionState) {
     sessionState = state
-    if state == .stopped {
+    // Keep the phone awake while connected: locking it backgrounds the app, which
+    // ends the session (see `handleDidEnterBackground`).
+    UIApplication.shared.isIdleTimerDisabled = hasSession
+    switch state {
+    case .started:
+      // Capabilities can only be added to a started session. Also runs when a paused
+      // session resumes; attaching is a no-op while Inputs is still alive.
+      if let session = deviceSession {
+        glassesInputs.attach(to: session)
+      }
+    case .stopped:
       endBackgroundStopErrorSuppression()
+      glassesInputs.detach()
       cleanupSession()
+    case .idle, .starting, .paused, .stopping:
+      break
     }
   }
 

@@ -82,6 +82,9 @@ struct CameraView: View {
 
         Spacer(minLength: 0)
 
+        AnalysisPanel(viewModel: viewModel)
+          .padding(.horizontal, 16)
+
         bottomBar
       }
     }
@@ -91,6 +94,7 @@ struct CameraView: View {
     .animation(.easeInOut(duration: 0.2), value: viewModel.isPaused)
     .animation(.easeInOut(duration: 0.2), value: viewModel.includeAudioInStream)
     .animation(.easeInOut(duration: 0.2), value: viewModel.isRecording)
+    .animation(.easeInOut(duration: 0.2), value: viewModel.analysisPhase)
     .alert("Something went wrong", isPresented: $viewModel.showError) {
       Button("OK") { viewModel.dismissError() }
     } message: {
@@ -224,6 +228,9 @@ struct CameraView: View {
       VStack(alignment: .leading, spacing: 6) {
         statusChip(label: "Session", value: viewModel.sessionStateText, active: viewModel.isSessionActive, present: viewModel.hasSession)
         statusChip(label: "Stream", value: viewModel.streamStateText, active: viewModel.isStreaming, present: viewModel.hasStream)
+        statusChip(
+          label: "Inputs", value: viewModel.inputsState.description, active: viewModel.inputsState == .active,
+          present: viewModel.inputsState != .inactive)
       }
 
       Spacer()
@@ -286,6 +293,7 @@ struct CameraView: View {
         // Reserved capture-row space + a single persistent button hold the button at
         // a fixed Y across every state.
         captureRow
+        analyzeButton
         anchoredPrimaryButton
       }
     }
@@ -311,6 +319,33 @@ struct CameraView: View {
       micToggle
     }
     .opacity(viewModel.hasSession ? 1 : 0)
+  }
+
+  /// Sends the current frame to Claude. Same action as a touchpad double tap, a
+  /// Neural Band tap or the capture button on the glasses.
+  private var analyzeButton: some View {
+    Button {
+      viewModel.analyze(trigger: .phoneButton)
+    } label: {
+      HStack(spacing: 8) {
+        if viewModel.isAnalyzing {
+          ProgressView().tint(.white)
+        } else {
+          Image(systemName: "sparkles")
+            .font(.system(size: 15, weight: .semibold))
+        }
+        Text(viewModel.isAnalyzing ? "Analyzing…" : "Analyze breadboard")
+          .font(.system(size: 15, weight: .semibold))
+      }
+      .foregroundStyle(.white)
+      .frame(maxWidth: .infinity)
+      .frame(height: 50)
+      .background(.ultraThinMaterial)
+      .clipShape(Capsule())
+    }
+    .accessibilityIdentifier("analyze_button")
+    .disabled(!viewModel.canAnalyze)
+    .opacity(viewModel.hasSession ? (viewModel.canAnalyze ? 1 : 0.35) : 0)
   }
 
   /// Photo and Record need a live stream.
