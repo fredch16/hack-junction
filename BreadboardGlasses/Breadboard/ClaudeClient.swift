@@ -1,34 +1,13 @@
 //
 // ClaudeClient.swift
 //
-// Sends one camera frame to the Claude Messages API (vision) and returns the reply split
-// into a few short lines for the glasses display plus the full text for the phone.
-// Swift has no official Anthropic SDK, so this talks to the REST endpoint directly.
+// The Claude implementation of `VisionModel`: sends one camera frame and a prompt to the
+// Messages API and returns the reply text. Swift has no official Anthropic SDK, so this
+// talks to the REST endpoint directly.
 //
 
 import Foundation
 import UIKit
-
-/// One completed analysis: the reply, plus the request metadata the session log records.
-struct BreadboardAnalysis: Sendable, Equatable {
-  /// 1...3 short lines for the 600x600 glasses display.
-  let glassesLines: [String]
-  /// The full reply, shown on the phone.
-  let detail: String
-  /// `model` from the response. Differs from the requested model when a fallback served it.
-  let model: String
-  let stopReason: String?
-  /// Wall clock from the first send until the final body arrived, retry wait included.
-  let latencyMs: Int
-  let inputTokens: Int?
-  let outputTokens: Int?
-  /// The `request-id` response header; quote it when reporting a failure to Anthropic.
-  let requestID: String?
-  let httpStatus: Int
-  /// Size of the JPEG that was sent.
-  let imageBytes: Int
-  let attempts: Int
-}
 
 enum ClaudeClientError: Error, LocalizedError, Sendable, Equatable {
   case missingAPIKey
@@ -73,13 +52,8 @@ enum ClaudeClientError: Error, LocalizedError, Sendable, Equatable {
   }
 }
 
-struct ClaudeClient: Sendable {
-  /// Sent verbatim as the user text block, after the image.
-  static let prompt = "Identify the electronic components and describe the breadboard state"
+struct ClaudeClient: VisionModel {
   static let model = "claude-opus-5-5"
-  /// Thinking is always on for this model; effort is the only depth control. "low" answers
-  /// faster but reads small parts (resistor bands, pin labels) less reliably.
-  static let effort = "medium"
   /// Thinking tokens count against this, so it is far above the length of the visible reply.
   static let maxTokens = 16000
 
@@ -93,39 +67,25 @@ struct ClaudeClient: Sendable {
   private static let defaultRetryDelay: Double = 1.5
   private static let maxRetryDelay: Double = 5
 
-  // The reply feeds two surfaces, so the format is fixed here and parsed by `parseReply`.
-  private static let systemPrompt = """
-    You are the vision assistant in a pair of smart glasses, helping someone who is building \
-    a circuit on a breadboard. The image is a frame from the glasses' camera.
-
-    Your reply is shown in two places, so write it in two parts:
-
-    First, at most 3 lines of at most 24 characters each: the single most important finding. \
-    Plain text only, with no markdown, bullets or numbering. These lines are rendered in \
-    large type on the glasses' 600x600 display, where anything longer is cut off, so short \
-    words matter more than complete sentences.
-
-    Then a line containing only ---
-
-    Then the full answer for the phone screen: the components you can identify (with values \
-    where they are legible, such as resistor colour bands) and the state of the breadboard \
-    (what is connected to what, the power rails, anything that looks miswired, loose or \
-    missing). When something is too small or blurry to read, say so rather than guessing.
-    """
-
   private let apiKey: String
   private let session: URLSession
+  /// Thinking is always on for this model; effort is the only depth control. "low" answers
+  /// fastest, which matters more for a live tutor than reading the last resistor band.
+  private let effort: String
 
-  init(apiKey: String = Secrets.anthropicAPIKey, session: URLSession = .shared) {
+  var name: String { Self.model }
+
+  init(apiKey: String = Secrets.anthropicAPIKey, effort: String = "low", session: URLSession = .shared) {
     self.apiKey = apiKey
+    self.effort = effort
     self.session = session
   }
 
   // MARK: - Request
 
-  /// Sends the frame and returns the parsed reply. Throws `ClaudeClientError` only.
+  /// Sends the frame and returns the reply text. Throws `ClaudeClientError` only.
   /// Retries once on 429 / 500 / 529 and on a timeout or dropped connection.
-  func analyze(jpegData: Data) async throws -> BreadboardAnalysis {
+  func send(frame jpegData: Data, prompt: String) async throws -> VisionReply {
     guard !apiKey.isEmpty else { throw ClaudeClientError.missingAPIKey }
 
     let clock = ContinuousClock()
@@ -134,7 +94,7 @@ struct ClaudeClient: Sendable {
 
     let request: URLRequest
     do {
-      request = try makeRequest(jpegData: jpegData)
+      request = try makeRequest(jpegData: jpegData, prompt: prompt)
     } catch {
       throw ClaudeClientError.invalidResponse(
         message: "could not encode the request (\(error.localizedDescription))",
@@ -143,9 +103,9 @@ struct ClaudeClient: Sendable {
 
     var attempt = 1
     while true {
-      switch await send(request, attempt: attempt, imageBytes: jpegData.count, elapsedMs: elapsedMs) {
-      case .success(let analysis):
-        return analysis
+      switch await send(request, attempt: attempt, elapsedMs: elapsedMs) {
+      case .success(let reply):
+        return reply
       case .failure(let error, let retryDelay):
         guard let retryDelay, attempt < Self.maxAttempts else { throw error }
         do {
@@ -160,18 +120,17 @@ struct ClaudeClient: Sendable {
   }
 
   private enum Outcome {
-    case success(BreadboardAnalysis)
+    case success(VisionReply)
     /// `retryDelay` is nil when the failure is not worth retrying.
     case failure(ClaudeClientError, retryDelay: Double?)
   }
 
-  private func makeRequest(jpegData: Data) throws -> URLRequest {
+  private func makeRequest(jpegData: Data, prompt: String) throws -> URLRequest {
     let body: [String: Any] = [
       "model": Self.model,
       "max_tokens": Self.maxTokens,
-      "output_config": ["effort": Self.effort],
+      "output_config": ["effort": effort],
       "fallbacks": "default",
-      "system": Self.systemPrompt,
       "messages": [
         [
           "role": "user",
@@ -185,7 +144,7 @@ struct ClaudeClient: Sendable {
                 "data": jpegData.base64EncodedString(),
               ],
             ],
-            ["type": "text", "text": Self.prompt],
+            ["type": "text", "text": prompt],
           ],
         ]
       ],
@@ -205,7 +164,6 @@ struct ClaudeClient: Sendable {
   private func send(
     _ request: URLRequest,
     attempt: Int,
-    imageBytes: Int,
     elapsedMs: @Sendable () -> Int
   ) async -> Outcome {
     let data: Data
@@ -261,24 +219,20 @@ struct ClaudeClient: Sendable {
       .filter { $0.type == "text" }
       .compactMap(\.text)
       .joined()
-    let parsed = Self.parseReply(text)
-    guard !parsed.glassesLines.isEmpty else {
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !text.isEmpty else {
       return .failure(
         .emptyReply(stopReason: message.stopReason, latencyMs: latencyMs), retryDelay: nil)
     }
 
     return .success(
-      BreadboardAnalysis(
-        glassesLines: parsed.glassesLines,
-        detail: parsed.detail,
+      VisionReply(
+        text: text,
         model: message.model ?? Self.model,
-        stopReason: message.stopReason,
         latencyMs: latencyMs,
         inputTokens: message.usage?.inputTokens,
         outputTokens: message.usage?.outputTokens,
         requestID: requestID,
-        httpStatus: http.statusCode,
-        imageBytes: imageBytes,
         attempts: attempt))
   }
 
@@ -342,91 +296,6 @@ struct ClaudeClient: Sendable {
     }
 
     let error: APIError?
-  }
-
-  // MARK: - Reply parsing
-
-  /// The glasses lines are capped here as well as in the prompt: the display truncates
-  /// silently, so an over-long line is better cut on our terms.
-  private static let maxGlassesLines = 3
-  private static let maxGlassesLineLength = 28
-
-  /// Splits a reply at the first `---` line into the short glasses lines (before it) and the
-  /// full answer (after it). Without a separator the first lines double as the glasses text
-  /// and the whole reply is the detail. Returns no lines only for an empty reply.
-  static func parseReply(_ text: String) -> (glassesLines: [String], detail: String) {
-    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return ([], "") }
-
-    let lines = trimmed
-      .replacingOccurrences(of: "\r\n", with: "\n")
-      .split(separator: "\n", omittingEmptySubsequences: false)
-      .map(String.init)
-
-    let head: [String]
-    var detail: String
-    if let separator = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == "---" }) {
-      head = Array(lines[..<separator])
-      detail = lines[(separator + 1)...]
-        .joined(separator: "\n")
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-    } else {
-      head = lines
-      detail = trimmed
-    }
-
-    var glassesLines = shortLines(from: head)
-    if glassesLines.isEmpty {
-      // The reply opened with the separator: summarize from the answer itself.
-      glassesLines = shortLines(from: detail.components(separatedBy: "\n"))
-    }
-    if glassesLines.isEmpty {
-      glassesLines = [capped(trimmed)]
-    }
-    if detail.isEmpty {
-      // Nothing after the separator: the phone still needs something to show.
-      detail = head.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-    if detail.isEmpty {
-      detail = trimmed
-    }
-    return (glassesLines, detail)
-  }
-
-  private static func shortLines(from lines: [String]) -> [String] {
-    Array(
-      lines
-        .map(cleanedGlassesLine)
-        .filter { !$0.isEmpty }
-        .prefix(maxGlassesLines))
-  }
-
-  /// Drops markdown the model was asked not to use (it would render literally on the
-  /// glasses) and caps the length.
-  private static func cleanedGlassesLine(_ line: String) -> String {
-    var cleaned = line.trimmingCharacters(in: .whitespaces)
-    while let first = cleaned.first {
-      if first == "#" {
-        cleaned = String(cleaned.dropFirst())
-      } else if "-*•–>".contains(first), cleaned.dropFirst().first?.isWhitespace == true {
-        // Only a marker followed by a space is a bullet; "-5V rail" keeps its sign.
-        cleaned = String(cleaned.dropFirst())
-      } else {
-        break
-      }
-      cleaned = cleaned.trimmingCharacters(in: .whitespaces)
-    }
-    cleaned = cleaned
-      .replacingOccurrences(of: "**", with: "")
-      .replacingOccurrences(of: "`", with: "")
-      .trimmingCharacters(in: .whitespaces)
-    return cleaned.isEmpty ? "" : capped(cleaned)
-  }
-
-  private static func capped(_ line: String) -> String {
-    guard line.count > maxGlassesLineLength else { return line }
-    let kept = line.prefix(maxGlassesLineLength - 1).trimmingCharacters(in: .whitespaces)
-    return kept + "…"
   }
 
   // MARK: - Image encoding

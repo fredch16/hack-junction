@@ -39,14 +39,6 @@ enum CapturePreview: Identifiable {
   }
 }
 
-/// Where the current Claude request stands. Drives the Analyze button and the result panel.
-enum AnalysisPhase: Equatable {
-  case idle
-  case sending
-  case done
-  case failed
-}
-
 /// Drives the camera screen by exercising the SDK's camera lifecycle as explicit
 /// steps: create/start a `DeviceSession`, add and start a `Stream`, capture or
 /// record, stop the stream, end the session. Owns the screen-scoped pieces —
@@ -85,15 +77,11 @@ final class CameraViewModel {
   var activePreview: CapturePreview?
   var isCapturingPhoto: Bool = false
 
-  // MARK: - Analysis
+  // MARK: - Tutor
 
-  var analysisPhase: AnalysisPhase = .idle
-  /// The latest successful reply; stays on screen until the next one replaces it.
-  var analysis: BreadboardAnalysis?
-  var analysisErrorMessage: String?
-  /// The frame that was sent for the current request, shown as a thumbnail.
-  var analyzedFrame: UIImage?
-  /// What asked for the current (or latest) analysis.
+  /// Steps, verdicts and auto-checking. Its changes are mirrored to the glasses.
+  let tutor: TutorEngine
+  /// What asked for the latest check or step change.
   var lastTrigger: AnalysisTrigger?
   /// The Inputs capability's state, mirrored from `GlassesInputs` for the status line.
   var inputsState: InputsState = .inactive
@@ -120,9 +108,8 @@ final class CameraViewModel {
     }
   }
 
-  var isAnalyzing: Bool { analysisPhase == .sending }
-  /// A frame is on hand to send: while streaming, or frozen on the last one while paused.
-  var canAnalyze: Bool { currentVideoFrame != nil && !isAnalyzing }
+  /// A frame is on hand to check: while streaming, or frozen on the last one while paused.
+  var canCheck: Bool { currentVideoFrame != nil && !tutor.isChecking && !tutor.isFinished }
 
   // MARK: - Video recording
 
@@ -228,13 +215,12 @@ final class CameraViewModel {
     "Couldn't capture photo. There may not be enough storage, or another capture is in progress. Try again in a few moments."
   @ObservationIgnored private let backgroundStopErrorSuppressionTimeout: Duration
 
-  @ObservationIgnored private let claude: ClaudeClient
   @ObservationIgnored private let log: SessionLogger
   /// Frames seen on the current stream; the frame callback runs off the main actor.
   @ObservationIgnored private let frameCounter = OSAllocatedUnfairLock(initialState: 0)
   @ObservationIgnored private let glassesInputs = GlassesInputs()
   @ObservationIgnored private let glassesDisplay = GlassesDisplay()
-  @ObservationIgnored private var analysisTask: Task<Void, Never>?
+  @ObservationIgnored private var checkTask: Task<Void, Never>?
   @ObservationIgnored private var lastAcceptedTriggerAt: ContinuousClock.Instant?
 
   /// The frame sent to Claude is a video frame, not a photo capture: a still crosses
@@ -254,12 +240,12 @@ final class CameraViewModel {
 
   init(
     wearables: WearablesInterface,
-    claude: ClaudeClient = ClaudeClient(),
+    model: VisionModel = ClaudeClient(),
     log: SessionLogger = .shared,
     backgroundStopErrorSuppressionTimeout: Duration = .seconds(5)
   ) {
     self.wearables = wearables
-    self.claude = claude
+    self.tutor = TutorEngine(model: model, log: log)
     self.log = log
     self.deviceSelector = AutoDeviceSelector(wearables: wearables)
     self.backgroundStopErrorSuppressionTimeout = backgroundStopErrorSuppressionTimeout
@@ -267,13 +253,15 @@ final class CameraViewModel {
     startAppLifecycleMonitoring()
     configureGlassesInputs()
     configureGlassesDisplay()
+    configureTutor()
   }
 
   isolated deinit {
     deviceMonitorTask?.cancel()
     appLifecycleTask?.cancel()
     backgroundStopSuppressionTask?.cancel()
-    analysisTask?.cancel()
+    checkTask?.cancel()
+    tutor.stopAutoCheck()
     deviceSession?.stop()
   }
 
@@ -479,79 +467,71 @@ final class CameraViewModel {
     }
   }
 
-  // MARK: - Analysis
+  // MARK: - Tutor
 
-  /// Sends the latest camera frame to Claude and publishes the reply. Called by the
-  /// Analyze button and by glasses gestures. One request at a time: a trigger that
-  /// arrives while a request is in flight, or right on the heels of another, is dropped.
-  func analyze(trigger: AnalysisTrigger) {
-    guard !isAnalyzing else { return }
+  /// Checks the current step against the latest camera frame. Called by the Check
+  /// button, the glasses capture button and the action button.
+  func checkStep(trigger: AnalysisTrigger) {
+    guard acceptTrigger(trigger) else { return }
+    // The last decoded frame is kept while the stream is paused, so a paused
+    // (frozen) preview can still be checked.
+    guard let frame = currentVideoFrame else {
+      log.log(.api, "check_skipped_no_frame", ["trigger": "\(trigger.rawValue)"])
+      return
+    }
+    checkTask = Task { [tutor] in
+      await tutor.check(frame: frame, trigger: trigger.rawValue)
+    }
+  }
+
+  /// Moves to the next step (or back to the start once finished). Called by a
+  /// touchpad double tap, a Neural Band pinch and a tap on the glasses card.
+  func advanceStep(trigger: AnalysisTrigger) {
+    guard acceptTrigger(trigger) else { return }
+    if tutor.isFinished {
+      tutor.restart()
+    } else {
+      tutor.next()
+    }
+  }
+
+  /// One gesture can arrive twice (a pinch as both an input event and a card tap; a
+  /// capture-button double press as a short press then a double press), so triggers
+  /// closer together than `triggerDebounce` count as one.
+  private func acceptTrigger(_ trigger: AnalysisTrigger) -> Bool {
     let now = ContinuousClock.now
-    if let last = lastAcceptedTriggerAt, now - last < Self.triggerDebounce { return }
+    if trigger != .phoneButton, let last = lastAcceptedTriggerAt, now - last < Self.triggerDebounce {
+      log.log(.inputs, "trigger_debounced", ["trigger": "\(trigger.rawValue)"])
+      return false
+    }
     lastAcceptedTriggerAt = now
     lastTrigger = trigger
-    log.log(.api, "analysis_triggered", ["trigger": "\(trigger.rawValue)"])
-
-    // The last decoded frame is kept while the stream is paused, so a paused
-    // (frozen) preview can still be analyzed.
-    guard let frame = currentVideoFrame else {
-      failAnalysis("No camera frame yet. Start the preview first.")
-      return
-    }
-    guard let jpegData = ClaudeClient.jpegData(for: frame) else {
-      failAnalysis("Couldn't encode the camera frame.")
-      return
-    }
-
-    analyzedFrame = frame
-    analysisErrorMessage = nil
-    analysisPhase = .sending
-    refreshGlassesDisplay()
-    log.log(.api, "analysis_request", ["imageBytes": .int(jpegData.count), "model": "\(ClaudeClient.model)"])
-    let startedAt = ContinuousClock.now
-    analysisTask = Task { [weak self, claude] in
-      do {
-        let result = try await claude.analyze(jpegData: jpegData)
-        self?.finishAnalysis(result)
-      } catch {
-        let elapsed = ContinuousClock.now - startedAt
-        self?.log.log(.api, "analysis_failed", [
-          "latencyMs": .int(Int(elapsed / .milliseconds(1))), "message": "\(error.localizedDescription)",
-        ])
-        self?.failAnalysis(error.localizedDescription)
-      }
-    }
+    log.log(.inputs, "trigger", ["trigger": "\(trigger.rawValue)"])
+    return true
   }
 
-  private func finishAnalysis(_ result: BreadboardAnalysis) {
-    log.log(.api, "analysis_reply", [
-      "model": "\(result.model)",
-      "latencyMs": .int(result.latencyMs),
-      "httpStatus": .int(result.httpStatus),
-      "inputTokens": LogValue(result.inputTokens),
-      "outputTokens": LogValue(result.outputTokens),
-      "stopReason": LogValue(result.stopReason),
-      "requestId": LogValue(result.requestID),
-      "attempts": .int(result.attempts),
-      "glassesLines": "\(result.glassesLines.joined(separator: " / "))",
-    ])
-    analysis = result
-    analysisErrorMessage = nil
-    analysisPhase = .done
-    refreshGlassesDisplay()
-  }
-
-  private func failAnalysis(_ message: String) {
-    analysisErrorMessage = message
-    analysisPhase = .failed
-    refreshGlassesDisplay()
+  private func configureTutor() {
+    tutor.onChange = { [weak self] in
+      self?.refreshGlassesDisplay()
+    }
+    // Auto-check only runs on live frames: a frozen (paused) frame would get the
+    // same verdict over and over.
+    tutor.startAutoCheck { [weak self] in
+      guard let self, self.isStreaming, self.hasReceivedFirstFrame else { return nil }
+      return self.currentVideoFrame
+    }
   }
 
   /// Routes glasses gestures (touchpad double tap, Neural Band tap, capture and
   /// action buttons) into `analyze(trigger:)`.
   private func configureGlassesInputs() {
     glassesInputs.onTrigger = { [weak self] trigger in
-      self?.analyze(trigger: trigger)
+      switch trigger {
+      case .touchpadSelect, .neuralBandSelect:
+        self?.advanceStep(trigger: trigger)
+      case .captureButton, .actionButton, .otherInput, .phoneButton, .displayTap:
+        self?.checkStep(trigger: trigger)
+      }
     }
     glassesInputs.onStateChange = { [weak self] state in
       self?.inputsState = state
@@ -570,10 +550,10 @@ final class CameraViewModel {
 
   // MARK: - Glasses display
 
-  /// A tap on the card shown on the glasses asks for a fresh analysis.
+  /// A tap on the card shown on the glasses advances the step, like a pinch.
   private func configureGlassesDisplay() {
     glassesDisplay.onTap = { [weak self] in
-      self?.analyze(trigger: .displayTap)
+      self?.advanceStep(trigger: .displayTap)
     }
     glassesDisplay.onStateChange = { [weak self] state in
       self?.displayState = state
@@ -603,21 +583,12 @@ final class CameraViewModel {
     displayDeviceId = nil
   }
 
-  /// Puts the screen matching the analysis phase on the glasses. Every send
-  /// replaces the whole display, so this is called on each phase change and again
-  /// when a paused session resumes.
+  /// Puts the card for the tutor's current state on the glasses. Every send replaces
+  /// the whole display, so this runs on every tutor change and again when a paused
+  /// session resumes.
   private func refreshGlassesDisplay() {
     guard glassesDisplay.isAttached else { return }
-    switch analysisPhase {
-    case .idle:
-      glassesDisplay.showReady()
-    case .sending:
-      glassesDisplay.showWorking()
-    case .done:
-      glassesDisplay.showResult(lines: analysis?.glassesLines ?? [])
-    case .failed:
-      glassesDisplay.showError(analysisErrorMessage ?? "Analysis failed")
-    }
+    glassesDisplay.show(TutorCards.card(for: TutorCards.state(of: tutor)))
   }
 
   // MARK: - Dismissers

@@ -3,7 +3,8 @@
 //
 // Drives the 600x600 display on Meta Ray-Ban Display glasses through the DAT Display
 // capability. Attaches to an already-started DeviceSession owned by CameraViewModel
-// and shows one of four glanceable screens: ready, working, result, error.
+// and shows one glanceable `GlassesCard` at a time: a short header, one large
+// headline, one line of detail, an optional status glyph and an optional image.
 //
 // This file deliberately does not import SwiftUI: the Display DSL's `Text`, `Button`
 // and `Image` would collide with SwiftUI's.
@@ -11,12 +12,33 @@
 
 import MWDATCore
 import MWDATDisplay
+import UIKit
+
+/// Everything the glasses show, as plain data, so the tutor can build cards without
+/// touching the Display DSL. Text is clipped to the display limits when shown.
+struct GlassesCard: Equatable, Sendable {
+  enum Glyph: Equatable, Sendable {
+    case none, ok, problem, working, info, error, look
+  }
+
+  /// Small text at the top, e.g. "Step 3/6 · Sensor power".
+  var header: String
+  /// The one large line, e.g. "LED has no ground".
+  var headline: String
+  /// One body line under it, e.g. "Add black wire to −". Empty to omit.
+  var detail: String = ""
+  var glyph: Glyph = .none
+  /// Shown between header and headline (magnifier crop, arrow).
+  var image: UIImage?
+  /// Whether a tap on the card is reported through `onTap`.
+  var tappable: Bool = true
+}
 
 @MainActor
 final class GlassesDisplay {
   // MARK: - Callbacks (all delivered on the main actor)
 
-  /// The wearer tapped the card on the glasses (ready, result and error screens).
+  /// The wearer tapped a tappable card on the glasses.
   var onTap: (() -> Void)?
   var onStateChange: ((DisplayState) -> Void)?
   /// Attach skipped (no display) / refused / send failed — for the session log.
@@ -28,22 +50,15 @@ final class GlassesDisplay {
 
   // MARK: - Layout limits
 
-  /// The user's brief: short text only, about three lines, large font.
-  nonisolated static let maxLines = 3
-  /// Characters per heading line before it is cut with an ellipsis. The SDK exposes
-  /// no font metrics, so this is a starting value to tune on the glasses.
-  nonisolated static let maxCharactersPerLine = 28
-  /// The error detail is body-sized text, so it gets a little more room.
-  nonisolated static let maxErrorCharacters = 40
+  /// Characters per line before it is cut with an ellipsis. The SDK exposes no font
+  /// metrics, so these are starting values to tune on the glasses.
+  nonisolated static let maxHeaderCharacters = 34
+  nonisolated static let maxHeadlineCharacters = 28
+  nonisolated static let maxDetailCharacters = 40
 
   // MARK: - Private
 
-  private enum Screen: Equatable {
-    case ready
-    case working
-    case result([String])
-    case error(String)
-  }
+  private typealias Screen = GlassesCard
 
   private var display: Display?
   /// Identity only, to keep `attach(to:)` idempotent; the view model owns the session.
@@ -155,56 +170,21 @@ final class GlassesDisplay {
 
   // MARK: - Screens
 
-  /// Idle card: tells the wearer what a tap does.
-  func showReady() {
-    request(.ready)
+  /// Replaces whatever the glasses show with `card`, clipped to the display limits.
+  func show(_ card: GlassesCard) {
+    var clipped = card
+    clipped.header = Self.clip(card.header, to: Self.maxHeaderCharacters)
+    clipped.headline = Self.clip(card.headline, to: Self.maxHeadlineCharacters)
+    clipped.detail = Self.clip(card.detail, to: Self.maxDetailCharacters)
+    request(clipped)
   }
 
-  func showWorking() {
-    request(.working)
-  }
-
-  /// Shows the reply, clipped to three short heading lines.
-  func showResult(lines: [String]) {
-    request(.result(Self.layoutLines(lines)))
-  }
-
-  func showError(_ message: String) {
-    let line = Self.layoutLines([message], maxLines: 1, maxCharacters: Self.maxErrorCharacters).first
-    request(.error(line ?? "Something went wrong"))
-  }
-
-  /// Pure layout rule for text headed to the glasses: split embedded newlines, trim,
-  /// strip list bullets, collapse whitespace, drop empties, then cap at three lines
-  /// of about 28 characters each (cut with an ellipsis).
-  nonisolated static func layoutLines(_ lines: [String]) -> [String] {
-    layoutLines(lines, maxLines: maxLines, maxCharacters: maxCharactersPerLine)
-  }
-
-  nonisolated private static func layoutLines(
-    _ lines: [String],
-    maxLines: Int,
-    maxCharacters: Int
-  ) -> [String] {
-    var result: [String] = []
-    for line in lines.flatMap({ $0.split(whereSeparator: \.isNewline) }) {
-      var words = line.split(whereSeparator: \.isWhitespace)
-      // "- 555 timer", "• LED", "* 10k resistor" -> drop the list marker.
-      if let first = words.first, first == "-" || first == "•" || first == "*" {
-        words.removeFirst()
-      }
-      let text = words.joined(separator: " ")
-      guard !text.isEmpty else { continue }
-      result.append(clip(text, to: maxCharacters))
-      if result.count == maxLines { break }
-    }
-    return result
-  }
-
-  nonisolated private static func clip(_ text: String, to limit: Int) -> String {
-    guard text.count > limit, limit > 1 else { return text }
-    let head = text.prefix(limit - 1)
-    return head.trimmingSuffixWhitespace() + "…"
+  /// Collapses whitespace (including newlines) and cuts `text` to `limit` characters
+  /// with an ellipsis.
+  nonisolated static func clip(_ text: String, to limit: Int) -> String {
+    let collapsed = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    guard collapsed.count > limit, limit > 1 else { return collapsed }
+    return collapsed.prefix(limit - 1).trimmingCharacters(in: .whitespaces) + "…"
   }
 
   // MARK: - Sending
@@ -301,59 +281,36 @@ final class GlassesDisplay {
   }
 
   /// Exactly one root FlexBox per send; each send replaces the whole display.
-  private func view(for screen: Screen) -> FlexBox {
-    switch screen {
-    case .ready:
-      return FlexBox(direction: .column, spacing: 12) {
-        Text("Breadboard", style: .heading)
-        Text("Tap to analyze", style: .body, color: .secondary)
-      }
-      .padding(24)
-      .background(.card)
-      .onTap(tapHandler)
-
-    case .working:
-      // No tap handler: an analysis is already in flight.
-      return FlexBox(direction: .row, spacing: 12, crossAlignment: .center) {
-        Icon(name: .eye, style: .filled)
-        Text("Analyzing…", style: .heading)
-      }
-      .padding(24)
-      .background(.card)
-
-    case .result(let lines):
-      return FlexBox(direction: .column, spacing: 12) {
-        if lines.isEmpty {
-          Text("No answer", style: .heading)
-        } else {
-          for line in lines {
-            Text(line, style: .heading)
-          }
+  private func view(for card: GlassesCard) -> FlexBox {
+    let root = FlexBox(direction: .column, spacing: 12) {
+      FlexBox(direction: .row, spacing: 10, crossAlignment: .center) {
+        if let icon = Self.iconName(for: card.glyph) {
+          Icon(name: icon, style: .filled)
         }
+        Text(card.header, style: .meta, color: .secondary)
       }
-      .padding(24)
-      .background(.card)
-      .onTap(tapHandler)
-
-    case .error(let message):
-      return FlexBox(direction: .column, spacing: 12) {
-        Text("Error", style: .heading)
-        Text(message, style: .body, color: .secondary)
+      if let image = card.image {
+        Image(image: image, sizePreset: .fill, cornerRadius: .medium)
       }
-      .padding(24)
-      .background(.card)
-      .onTap(tapHandler)
+      Text(card.headline, style: .heading)
+      if !card.detail.isEmpty {
+        Text(card.detail, style: .body, color: .secondary)
+      }
     }
+    .padding(24)
+    .background(.card)
+    return card.tappable ? root.onTap(tapHandler) : root
   }
-}
 
-extension Substring {
-  /// The substring without trailing whitespace, as a `String`.
-  fileprivate func trimmingSuffixWhitespace() -> String {
-    var end = endIndex
-    while end > startIndex, self[index(before: end)].isWhitespace {
-      end = index(before: end)
+  private static func iconName(for glyph: GlassesCard.Glyph) -> IconName? {
+    switch glyph {
+    case .none: return nil
+    case .ok: return .checkmarkCircle
+    case .problem: return .exclamationTriangle
+    case .working: return .eye
+    case .info: return .iCircle
+    case .error: return .x
+    case .look: return .fourCornerFrame
     }
-    return String(self[startIndex..<end])
   }
 }

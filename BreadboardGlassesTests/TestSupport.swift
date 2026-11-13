@@ -39,6 +39,14 @@ func claudeReplyBody(text: String) -> String {
   return String(decoding: data, as: UTF8.self)
 }
 
+/// A Messages API success body carrying a step verdict as JSON text.
+func claudeVerdictBody(status: String, message: String, fix: String = "", box: [Double]? = nil) -> String {
+  var verdict: [String: Any] = ["status": status, "message": message, "fix": fix]
+  verdict["box"] = box ?? NSNull()
+  guard let data = try? JSONSerialization.data(withJSONObject: verdict) else { return "{}" }
+  return claudeReplyBody(text: String(decoding: data, as: UTF8.self))
+}
+
 /// Hosts the mock glasses' display preview (a web view rendering the Display
 /// capability's content at 600x600) so tests can read and tap what the wearer would see.
 @MainActor
