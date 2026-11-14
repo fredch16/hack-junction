@@ -240,7 +240,7 @@ final class CameraViewModel {
 
   init(
     wearables: WearablesInterface,
-    model: VisionModel = ClaudeClient(),
+    model: VisionModel = VisionModels.preferred(),
     log: SessionLogger = .shared,
     backgroundStopErrorSuppressionTimeout: Duration = .seconds(5)
   ) {

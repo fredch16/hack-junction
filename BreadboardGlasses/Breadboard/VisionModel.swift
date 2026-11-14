@@ -31,3 +31,18 @@ protocol VisionModel: Sendable {
   /// Errors carry a user-readable `localizedDescription`.
   func send(frame jpegData: Data, prompt: String) async throws -> VisionReply
 }
+
+enum VisionModels {
+  /// Gemini when its key is set in Secrets.swift, else Claude. The launch argument
+  /// `--model claude` or `--model gemini` overrides.
+  static func preferred(arguments: [String] = ProcessInfo.processInfo.arguments) -> VisionModel {
+    if let flag = arguments.firstIndex(of: "--model"), flag + 1 < arguments.count {
+      switch arguments[flag + 1] {
+      case "claude": return ClaudeClient()
+      case "gemini": return GeminiClient()
+      default: break
+      }
+    }
+    return Secrets.geminiAPIKey.isEmpty ? ClaudeClient() : GeminiClient()
+  }
+}
