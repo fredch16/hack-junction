@@ -497,14 +497,17 @@ final class CameraViewModel {
 
   /// One gesture can arrive twice (a pinch as both an input event and a card tap; a
   /// capture-button double press as a short press then a double press), so triggers
-  /// closer together than `triggerDebounce` count as one.
+  /// closer together than `triggerDebounce` count as one. Phone buttons are never
+  /// doubled, so they neither get debounced nor start the window.
   private func acceptTrigger(_ trigger: AnalysisTrigger) -> Bool {
-    let now = ContinuousClock.now
-    if trigger != .phoneButton, let last = lastAcceptedTriggerAt, now - last < Self.triggerDebounce {
-      log.log(.inputs, "trigger_debounced", ["trigger": "\(trigger.rawValue)"])
-      return false
+    if trigger != .phoneButton {
+      let now = ContinuousClock.now
+      if let last = lastAcceptedTriggerAt, now - last < Self.triggerDebounce {
+        log.log(.inputs, "trigger_debounced", ["trigger": "\(trigger.rawValue)"])
+        return false
+      }
+      lastAcceptedTriggerAt = now
     }
-    lastAcceptedTriggerAt = now
     lastTrigger = trigger
     log.log(.inputs, "trigger", ["trigger": "\(trigger.rawValue)"])
     return true

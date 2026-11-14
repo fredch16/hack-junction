@@ -57,6 +57,15 @@ final class MockDeviceKitViewModel {
       return
     }
     cardViewModels.append(MockDeviceCardViewModel(device: mockDevice, model: model))
+    if model == .metaRayBanDisplay {
+      MockDisplayServer.start()
+    }
+  }
+
+  /// Shows a device paired elsewhere (the `--demo` setup) as a card.
+  func adopt(_ device: MockGlasses, model: GlassesModel) {
+    cardViewModels.removeAll { $0.id == device.deviceIdentifier }
+    cardViewModels.append(MockDeviceCardViewModel(device: device, model: model, hasCameraFeed: true))
   }
 
   func unpairDevice(_ device: MockDevice) {

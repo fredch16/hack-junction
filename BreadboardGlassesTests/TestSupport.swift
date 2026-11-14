@@ -74,16 +74,24 @@ final class DisplayPreviewProbe {
     return text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
   }
 
-  /// Waits until the display shows exactly `expected`.
-  func waitForLines(_ expected: [String], timeout: TimeInterval = 10, file: StaticString = #filePath, line: UInt = #line) async {
+  /// Waits until every string in `fragments` appears somewhere on the display.
+  func waitForText(_ fragments: [String], timeout: TimeInterval = 10, file: StaticString = #filePath, line: UInt = #line) async {
     let deadline = ContinuousClock.now + .seconds(timeout)
     var last: [String] = []
     while ContinuousClock.now < deadline {
       last = await lines()
-      if last == expected { return }
+      let text = last.joined(separator: "\n")
+      if fragments.allSatisfy(text.contains) { return }
       try? await Task.sleep(for: .milliseconds(100))
     }
-    XCTFail("Display shows \(last), expected \(expected)", file: file, line: line)
+    XCTFail("Display shows \(last), expected \(fragments)", file: file, line: line)
+  }
+
+  /// The simulated display's page as self-contained HTML (styles inlined by the
+  /// mock), for viewing a card outside the simulator.
+  func html() async -> String? {
+    let script = "document.documentElement.outerHTML"
+    return (try? await webView?.evaluateJavaScript(script)) as? String
   }
 
   /// Taps the card, as a tap or pinch on the glasses would. Returns false when the

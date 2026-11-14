@@ -44,6 +44,14 @@ struct BreadboardGlassesApp: App {
     }
 
     #if DEBUG
+    // `--demo`: open straight into a mock Meta Ray-Ban Display session, with the
+    // display served to the Chrome simulator extension (see MockDisplayServer).
+    if DemoSetup.isRequested, let device = DemoSetup.run() {
+      let viewModel = MockDeviceKitViewModel(mockDeviceKit: MockDeviceKit.shared)
+      viewModel.adopt(device, model: .metaRayBanDisplay)
+      _mockDeviceKitViewModel = State(wrappedValue: viewModel)
+    }
+
     // Start the test server when launched by XCUITests so tests can control
     // mock device setup via HTTP commands from the test process.
     if ProcessInfo.processInfo.arguments.contains("--ui-testing") {

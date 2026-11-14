@@ -99,6 +99,9 @@ struct CameraView: View {
     .animation(.easeInOut(duration: 0.2), value: viewModel.includeAudioInStream)
     .animation(.easeInOut(duration: 0.2), value: viewModel.isRecording)
     .animation(.easeInOut(duration: 0.2), value: viewModel.tutor.stepIndex)
+    #if DEBUG
+    .task { await DemoSetup.autostart(viewModel) }
+    #endif
     .alert("Something went wrong", isPresented: $viewModel.showError) {
       Button("OK") { viewModel.dismissError() }
     } message: {

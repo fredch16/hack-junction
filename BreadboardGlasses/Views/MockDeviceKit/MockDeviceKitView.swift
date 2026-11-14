@@ -61,6 +61,14 @@ struct MockDeviceKitView: View {
                 MockDeviceKitButton("Pair Meta Ray-Ban Display", disabled: viewModel.cardViewModels.count >= 3) {
                   viewModel.pairGlasses(model: .metaRayBanDisplay)
                 }
+
+                if let url = MockDisplayServer.url {
+                  Text("Display preview: open \(url.absoluteString) in Chrome with the Meta Ray-Ban Display Simulator extension.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .accessibilityIdentifier("mock_display_server_url")
+                }
               } else {
                 MockDeviceKitButton("Enable MockDeviceKit") {
                   viewModel.enable()
